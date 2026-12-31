@@ -1,7 +1,11 @@
 //! Trial design under a discrete, equally weighted PSA prior.
+mod exact;
+pub use exact::BinaryPrior;
+pub mod input;
 mod matrix;
 mod regression;
 mod trial;
+pub mod uncertainty;
 use matrix::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -12,6 +16,7 @@ pub enum Endpoint {
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
+    Exact,
     Importance,
     Nested { inner: usize },
     Moment,
@@ -36,6 +41,8 @@ pub struct Point {
     pub evsi: f64,
     pub cost: f64,
     pub enbs: f64,
+    pub mcse: Option<f64>,
+    pub min_ess: Option<f64>,
     pub mean_ess: Option<f64>,
 }
 pub struct Curve {
@@ -115,6 +122,7 @@ impl Psa {
         if sizes.is_empty()
             || times.is_empty()
             || sizes.contains(&0)
+            || sizes.iter().any(|&n| n > u32::MAX as usize)
             || times.iter().any(|t| {
                 !t.is_finite()
                     || *t < 0.
@@ -145,27 +153,34 @@ impl Psa {
             best: None,
             evpi,
         };
-        let moment = matches!(cfg.method, Method::Moment).then(|| self.moment_prior());
+        let laws = self.likelihood(cfg.method);
+        let moment = matches!(cfg.method, Method::Moment)
+            .then(|| self.moment_prior())
+            .transpose()?;
+        let exact = matches!(cfg.method, Method::Exact)
+            .then(|| self.prepare_exact())
+            .transpose()?;
         for &n in sizes {
+            let integrated = exact.as_ref().map(|f| f(n, cfg.threads)).transpose()?;
             for &follow in times {
                 let cost = cfg.fixed
                     + n as f64
                         * self.arms as f64
                         * (cfg.per_patient + follow * cfg.per_patient_time);
-                let (values, ess) = self.run(n, follow, cfg, moment.as_ref())?;
-                // Center simulated preposterior means at the known prior expectation.
-                let avg = means(&values, d);
-                let mut gain = 0.;
-                for row in values.chunks_exact(d) {
-                    let mut best = 0_f64;
-                    for j in 0..d {
-                        best = best.max(row[j] - avg[j] + self.mean[j]);
+                let (evsi, ess, min_ess, mcse) = if let Some(v) = integrated {
+                    (v, None, None, None)
+                } else {
+                    let (values, ess, min_ess) =
+                        self.run(n, follow, cfg, moment.as_ref(), &laws)?;
+                    if !values.iter().all(|v| v.is_finite()) {
+                        return Err("nonfinite estimates");
                     }
-                    gain += best;
-                }
-                let evsi = (gain / (values.len() / d) as f64 - base).max(0.);
+                    let mc = matches!(cfg.method, Method::Importance | Method::Nested { .. });
+                    let (v, se) = uncertainty::summarize(&values, &self.mean, mc)?;
+                    (v, ess, min_ess, se)
+                };
                 let enbs = cfg.population * evsi - cost;
-                if !enbs.is_finite() || !evpi.is_finite() || !values.iter().all(|v| v.is_finite()) {
+                if !enbs.is_finite() || !evpi.is_finite() {
                     return Err("numeric overflow, rescale inputs");
                 }
                 let p = Point {
@@ -175,6 +190,8 @@ impl Psa {
                     cost,
                     enbs,
                     mean_ess: ess,
+                    min_ess,
+                    mcse,
                 };
                 if enbs > 0. && curve.best.is_none_or(|b| enbs > b.enbs) {
                     curve.best = Some(p)

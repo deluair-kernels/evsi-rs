@@ -1,8 +1,8 @@
 use super::*;
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 impl Rng {
-    fn uniform(&mut self) -> f64 {
+    pub(super) fn uniform(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
         let mut x = self.0;
         x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -13,12 +13,85 @@ impl Rng {
         (-2. * self.uniform().ln()).sqrt() * (std::f64::consts::TAU * self.uniform()).cos()
     }
 }
-enum Law {
-    Binomial(f64, f64),
-    Normal(f64, f64),
-    Exponential(f64, f64),
+type Simulation = (Vec<f64>, Option<f64>, Option<f64>);
+pub(super) struct Likelihood {
+    informative: Vec<bool>,
+    columns: Vec<(usize, Law)>,
 }
+enum Law {
+    Binomial(Vec<f64>, Vec<f64>),
+    Normal(Vec<f64>, f64),
+    Exponential(Vec<f64>, Vec<f64>),
+}
+impl Likelihood {
+    // Tile the PSA axis to keep the current log weights in L1 while
+    // applying each informative endpoint in a branch-free inner loop.
+    fn weights(&self, n: f64, data: &[f64], weights: &mut [f64]) -> f64 {
+        const TILE: usize = 512;
+        let mut high = f64::NEG_INFINITY;
+        for (block, w) in weights.chunks_mut(TILE).enumerate() {
+            let offset = block * TILE;
+            w.fill(0.);
+            for (j, law) in &self.columns {
+                let a = data[2 * j];
+                let add = |w: &mut [f64], scale: f64, col: &[f64]| {
+                    if scale != 0. {
+                        for (v, x) in w.iter_mut().zip(&col[offset..]) {
+                            *v += scale * x;
+                        }
+                    }
+                };
+                match law {
+                    Law::Binomial(lp, lq) => {
+                        add(w, a, lp);
+                        add(w, n - a, lq);
+                    }
+                    Law::Exponential(log_rate, rate) => {
+                        add(w, a, log_rate);
+                        add(w, -data[2 * j + 1], rate);
+                    }
+                    Law::Normal(mean, sd) => {
+                        for (v, x) in w.iter_mut().zip(&mean[offset..]) {
+                            *v -= 0.5 * n * ((a - x) / sd).powi(2);
+                        }
+                    }
+                }
+            }
+            high = w.iter().copied().fold(high, f64::max);
+        }
+        high
+    }
+}
+
 impl Psa {
+    pub(super) fn likelihood(&self, method: Method) -> Likelihood {
+        let p = self.endpoints.len() * self.arms;
+        let informative: Vec<_> = (0..p)
+            .map(|j| self.theta.chunks_exact(p).any(|r| r[j] != self.theta[j]))
+            .collect();
+        let mut columns = Vec::new();
+        if !matches!(method, Method::Gam | Method::Gp | Method::Exact) {
+            for (j, &keep) in informative.iter().enumerate() {
+                if !keep {
+                    continue;
+                }
+                let x: Vec<_> = self.theta.chunks_exact(p).map(|r| r[j]).collect();
+                let log = || x.iter().map(|v| v.ln()).collect();
+                let law = match self.endpoints[j / self.arms] {
+                    Endpoint::Binary => {
+                        Law::Binomial(log(), x.iter().map(|v| (-v).ln_1p()).collect())
+                    }
+                    Endpoint::Continuous { sd } => Law::Normal(x, sd),
+                    Endpoint::Survival => Law::Exponential(log(), x),
+                };
+                columns.push((j, law));
+            }
+        }
+        Likelihood {
+            informative,
+            columns,
+        }
+    }
     fn simulate(&self, n: usize, time: f64, rng: &mut Rng, data: &mut [f64]) -> usize {
         let idx = (rng.uniform() * self.rows as f64) as usize;
         let p = self.arms * self.endpoints.len();
@@ -53,10 +126,16 @@ impl Psa {
         time: f64,
         c: Config,
         prior: Option<&MomentPrior>,
-    ) -> Result<(Vec<f64>, Option<f64>), &'static str> {
+        laws: &Likelihood,
+    ) -> Result<Simulation, &'static str> {
         let p = self.endpoints.len() * self.arms;
         let d = self.arms - 1;
         let reg = matches!(c.method, Method::Gam | Method::Gp);
+        let informative = &laws.informative;
+        if !informative.iter().any(|&v| v) {
+            let ess = (!reg).then_some(self.rows as f64);
+            return Ok((vec![0.; d], ess, ess));
+        }
         let width = if reg {
             2 * p + d
         } else if prior.is_some() {
@@ -75,23 +154,6 @@ impl Psa {
             c.threads
                 .min(std::thread::available_parallelism().map_or(1, usize::from)),
         );
-        let informative: Vec<_> = (0..p)
-            .map(|j| self.theta.chunks_exact(p).any(|r| r[j] != self.theta[j]))
-            .collect();
-        let laws: Vec<_> = if reg {
-            vec![]
-        } else {
-            self.theta
-                .iter()
-                .enumerate()
-                .map(|(j, &x)| match self.endpoints[(j % p) / self.arms] {
-                    Endpoint::Binary => Law::Binomial(x.ln(), (-x).ln_1p()),
-                    Endpoint::Continuous { sd } => Law::Normal(x, sd),
-                    Endpoint::Survival => Law::Exponential(x.ln(), x),
-                })
-                .collect()
-        };
-        let (laws, informative) = (&laws, &informative);
         std::thread::scope(|s| {
             for (b, chunk) in result.chunks_mut(block * width).enumerate() {
                 s.spawn(move || {
@@ -112,30 +174,7 @@ impl Psa {
                             out[2 * p..].copy_from_slice(&self.nb[idx * d..][..d]);
                             continue;
                         }
-                        let mut high = f64::NEG_INFINITY;
-                        for (v, params) in w.iter_mut().zip(laws.chunks_exact(p)) {
-                            let mut ll = 0.;
-                            for (j, law) in params.iter().enumerate() {
-                                let a = data[2 * j];
-                                let m = n as f64;
-                                match *law {
-                                    Law::Binomial(lp, lq) => {
-                                        if a > 0. {
-                                            ll += a * lp
-                                        }
-                                        if a < m {
-                                            ll += (m - a) * lq
-                                        }
-                                    }
-                                    Law::Normal(x, sd) => ll -= 0.5 * m * ((a - x) / sd).powi(2),
-                                    Law::Exponential(log_rate, rate) => {
-                                        ll += a * log_rate - data[2 * j + 1] * rate
-                                    }
-                                }
-                            }
-                            *v = ll;
-                            high = high.max(ll)
-                        }
+                        let high = laws.weights(n as f64, &data, &mut w);
                         let (mut z, mut ss) = (0., 0.);
                         mu.fill(0.);
                         for (v, row) in w.iter_mut().zip(self.nb.chunks_exact(d)) {
@@ -186,17 +225,21 @@ impl Psa {
             return Err("nonfinite simulation or posterior weights");
         }
         if reg {
-            return Ok((regression::fit(&result, 2 * p, d, c.method)?, None));
+            return Ok((regression::fit(&result, 2 * p, d, c.method)?, None, None));
         }
+        let min = result
+            .chunks_exact(width)
+            .map(|r| r[0])
+            .fold(f64::INFINITY, f64::min);
         let ess = result.chunks_exact(width).map(|r| r[0]).sum::<f64>() / c.draws as f64;
         if let Some(prior) = prior {
             let cov = means(&result, width);
-            return Ok((prior.transform(&cov[1..], d), Some(ess)));
+            return Ok((prior.transform(&cov[1..], d)?, Some(ess), Some(min)));
         }
         for i in 0..c.draws {
             result.copy_within(i * width + 1..(i + 1) * width, i * d)
         }
         result.truncate(d * c.draws);
-        Ok((result, Some(ess)))
+        Ok((result, Some(ess), Some(min)))
     }
 }

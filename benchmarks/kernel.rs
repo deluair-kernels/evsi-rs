@@ -1,4 +1,4 @@
-use evsi_core::binary_decision_evsi;
+use evsi_core::BinaryPrior;
 use std::{hint::black_box, time::Instant};
 fn main() {
     let bytes = std::fs::read(std::env::args().nth(1).unwrap()).unwrap();
@@ -8,16 +8,19 @@ fn main() {
         .iter()
         .map(|b| f64::from_ne_bytes(*b))
         .collect();
-    let (d, l) = raw.split_at(std::env::args().nth(2).unwrap().parse().unwrap());
-    for i in 0..13 {
+    let (p, d) = raw.split_at(raw.len() / 2);
+    let prior = BinaryPrior::new(p, d).unwrap();
+    let n = std::env::args().nth(2).unwrap().parse().unwrap();
+    let threads = std::env::args().nth(3).unwrap().parse().unwrap();
+    for i in 0..11 {
         let start = Instant::now();
         let mut v = 0.;
-        for _ in 0..32 {
-            v = black_box(binary_decision_evsi(black_box(d), black_box(l)));
+        for _ in 0..8 {
+            v = black_box(prior.evsi_parallel(black_box(n), threads).unwrap());
         }
-        let elapsed = start.elapsed().as_nanos() / 32;
+        let ns = start.elapsed().as_nanos() / 8;
         if i >= 2 {
-            println!("{elapsed} {v:.17e}")
+            println!("{ns} {v:.17e}")
         }
     }
 }
